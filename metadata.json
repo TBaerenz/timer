@@ -1,0 +1,5 @@
+{
+  "name": "MiniTimer",
+  "description": "Schwebende Timer-Web-App (PWA) & Chrome Extension mit kontextbezogenem Scroll- und Google-Slides-Pinning.",
+  "requestFramePermissions": []
+}
