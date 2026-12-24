@@ -126,12 +126,26 @@ export const TimerWidget: React.FC<TimerWidgetProps> = ({
     return () => window.cancelAnimationFrame(rafId);
   }, [isEditing]);
 
+  const cancelPendingDrag = useCallback(() => {
+    const drag = dragStateRef.current;
+    if (drag?.captured && rootRef.current) {
+      try {
+        rootRef.current.releasePointerCapture(drag.pointerId);
+      } catch {
+        // Ignore.
+      }
+    }
+    dragStateRef.current = null;
+    setIsDragging(false);
+  }, []);
+
   const startEditing = useCallback(() => {
     if (editSessionRef.current) return;
+    cancelPendingDrag();
     editSessionRef.current = true;
     setDraft(formatEditableTime(computeRemainingMs(timer) || timer.durationMs));
     setIsEditing(true);
-  }, [timer]);
+  }, [cancelPendingDrag, timer]);
 
   const commitEdit = useCallback(() => {
     if (!editSessionRef.current) return;
@@ -166,7 +180,7 @@ export const TimerWidget: React.FC<TimerWidgetProps> = ({
     if (e.button !== 0 && e.pointerType === 'mouse') return;
 
     const target = e.target as HTMLElement | null;
-    if (target && target.closest('button, input')) {
+    if (target && target.closest('button, input, .mt-center')) {
       return;
     }
 
@@ -197,7 +211,7 @@ export const TimerWidget: React.FC<TimerWidgetProps> = ({
         e.clientX - drag.startClientX,
         e.clientY - drag.startClientY,
       );
-      if (dist < 4) {
+      if (dist < 6) {
         return;
       }
       drag.moved = true;
@@ -403,6 +417,11 @@ export const TimerWidget: React.FC<TimerWidgetProps> = ({
         {/* Center time readout with double-click inline edit */}
         <div
           className="mt-center"
+          onPointerDown={(e) => {
+            e.stopPropagation();
+            cancelPendingDrag();
+          }}
+          onMouseDown={(e) => e.stopPropagation()}
           onDoubleClick={(e) => {
             e.preventDefault();
             e.stopPropagation();
