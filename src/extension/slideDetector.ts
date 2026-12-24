@@ -272,15 +272,89 @@ export interface ViewportRect {
   height: number;
 }
 
-function fitViewBoxRect(rect: ViewportRect, svgEl: SVGSVGElement | null): ViewportRect {
+function isValidSlideRect(r: ViewportRect): boolean {
+  if (!Number.isFinite(r.left) || !Number.isFinite(r.top)) return false;
+  if (r.width < 200 || r.height < 110) return false;
+  const ratio = r.width / r.height;
+  // Standard presentations range roughly from vertical (0.56) to ultrawide (2.5)
+  if (ratio < 0.5 || ratio > 3.0) return false;
+  if (r.left + r.width <= 0 || r.top + r.height <= 0) return false;
+  if (r.left >= window.innerWidth || r.top >= window.innerHeight) return false;
+  return true;
+}
+
+/**
+ * Projects a local SVG rectangle through an element's getScreenCTM()
+ * into top-window viewport pixel coordinates.
+ */
+function projectSvgRect(
+  el: SVGGraphicsElement,
+  x: number,
+  y: number,
+  width: number,
+  height: number,
+  offsetLeft: number,
+  offsetTop: number,
+): ViewportRect | null {
+  if (width <= 0 || height <= 0) return null;
+  const ctm = typeof el.getScreenCTM === 'function' ? el.getScreenCTM() : null;
+  if (!ctm) return null;
+  try {
+    const p1 = new DOMPoint(x, y).matrixTransform(ctm);
+    const p2 = new DOMPoint(x + width, y + height).matrixTransform(ctm);
+    const rect: ViewportRect = {
+      left: Math.min(p1.x, p2.x) + offsetLeft,
+      top: Math.min(p1.y, p2.y) + offsetTop,
+      width: Math.abs(p2.x - p1.x),
+      height: Math.abs(p2.y - p1.y),
+    };
+    return isValidSlideRect(rect) ? rect : null;
+  } catch {
+    return null;
+  }
+}
+
+function fitViewBoxRect(
+  rect: ViewportRect,
+  svgEl: SVGSVGElement | null,
+  offsetLeft: number,
+  offsetTop: number,
+): ViewportRect {
   if (!svgEl) return rect;
   const vb = svgEl.viewBox?.baseVal;
   if (!vb || vb.width <= 0 || vb.height <= 0) return rect;
 
+  // Prefer exact CTM projection of the SVG viewBox when available
+  const projected = projectSvgRect(
+    svgEl,
+    vb.x,
+    vb.y,
+    vb.width,
+    vb.height,
+    offsetLeft,
+    offsetTop,
+  );
+  if (projected) {
+    // Only use projected if it matches or sits neatly inside the SVG bounding box (letterbox fit)
+    const boxRatio = rect.width / rect.height;
+    const vbRatio = vb.width / vb.height;
+    if (Math.abs(boxRatio - vbRatio) >= 0.008) {
+      const scale = Math.min(rect.width / vb.width, rect.height / vb.height);
+      const fittedWidth = vb.width * scale;
+      const fittedHeight = vb.height * scale;
+      return {
+        left: rect.left + (rect.width - fittedWidth) / 2,
+        top: rect.top + (rect.height - fittedHeight) / 2,
+        width: fittedWidth,
+        height: fittedHeight,
+      };
+    }
+    return projected;
+  }
+
   const boxRatio = rect.width / rect.height;
   const vbRatio = vb.width / vb.height;
-  // If aspect ratios differ meaningfully (e.g. letterboxed fullscreen SVG), compute exact inner slide box
-  if (Math.abs(boxRatio - vbRatio) < 0.01) {
+  if (Math.abs(boxRatio - vbRatio) < 0.008) {
     return rect;
   }
 
@@ -295,74 +369,164 @@ function fitViewBoxRect(rect: ViewportRect, svgEl: SVGSVGElement | null): Viewpo
   };
 }
 
+/**
+ * Resolves the exact clipPath page boundary inside a Google Slides SVG
+ * (ignores overflowing shapes and empty grey workspace margins around the slide).
+ */
+function resolveClippedPageRect(
+  doc: Document,
+  svg: SVGSVGElement,
+  offsetLeft: number,
+  offsetTop: number,
+): ViewportRect | null {
+  const candidates = Array.from(svg.querySelectorAll<SVGGraphicsElement>('g[clip-path]'));
+  let best: ViewportRect | null = null;
+  let bestArea = 0;
+
+  for (const group of candidates) {
+    const attr = group.getAttribute('clip-path') || '';
+    const idMatch = attr.match(/url\(#([^)]+)\)/);
+    if (!idMatch) continue;
+    const clipEl =
+      svg.getElementById?.(idMatch[1]) || doc.getElementById(idMatch[1]);
+    if (!clipEl) continue;
+    const clipRect = clipEl.querySelector('rect');
+    if (!clipRect) continue;
+
+    const x = Number.parseFloat(clipRect.getAttribute('x') || '0');
+    const y = Number.parseFloat(clipRect.getAttribute('y') || '0');
+    const w = Number.parseFloat(clipRect.getAttribute('width') || '0');
+    const h = Number.parseFloat(clipRect.getAttribute('height') || '0');
+    const projected = projectSvgRect(group, x, y, w, h, offsetLeft, offsetTop);
+    if (!projected) continue;
+
+    // Ignore tiny element clips (text boxes, icons); pick the dominant full-slide page clip
+    const area = projected.width * projected.height;
+    if (area > bestArea) {
+      bestArea = area;
+      best = projected;
+    }
+  }
+
+  return best;
+}
+
+/**
+ * Finds the exact white/colored background <rect> representing the full slide sheet
+ * inside Google Slides' Editor SVG canvas.
+ */
+function resolveSvgPageRectByBackground(
+  svg: SVGSVGElement,
+  svgBounds: ViewportRect,
+  offsetLeft: number,
+  offsetTop: number,
+): ViewportRect | null {
+  const rects = Array.from(svg.querySelectorAll<SVGRectElement>('rect'));
+  let best: ViewportRect | null = null;
+  let bestArea = 0;
+
+  for (const r of rects) {
+    const w = r.width?.baseVal?.value ?? Number.parseFloat(r.getAttribute('width') || '0');
+    const h = r.height?.baseVal?.value ?? Number.parseFloat(r.getAttribute('height') || '0');
+    if (w <= 0 || h <= 0) continue;
+    const x = r.x?.baseVal?.value ?? Number.parseFloat(r.getAttribute('x') || '0');
+    const y = r.y?.baseVal?.value ?? Number.parseFloat(r.getAttribute('y') || '0');
+    const projected = projectSvgRect(r, x, y, w, h, offsetLeft, offsetTop);
+    if (!projected) continue;
+
+    // Must cover a meaningful portion of the SVG canvas (excludes tiny shape rects)
+    if (projected.width > svgBounds.width * 1.05 || projected.height > svgBounds.height * 1.05) {
+      continue;
+    }
+    const area = projected.width * projected.height;
+    if (area < svgBounds.width * svgBounds.height * 0.12) continue;
+
+    if (area > bestArea) {
+      bestArea = area;
+      best = projected;
+    }
+  }
+
+  return best;
+}
+
 function findSlideRectInDocument(
   doc: Document,
   offsetLeft = 0,
   offsetTop = 0,
 ): ViewportRect | null {
-  // Ordered strictly from exact rendered slide page surface -> broader viewer container
-  const exactSlideSelectors = [
-    // Present mode exact slide SVG/page
+  // 1) Present / Slideshow mode exact slide SVG (exact 1:1 slide frame inside letterbox)
+  const presentSelectors = [
     '.punch-viewer-svgpage-svgcontainer > svg',
     '.punch-viewer-svgpage-svgcontainer',
     '.punch-viewer-svgpage',
-    // Editor mode exact slide page surface (excludes grey desk margin, filmstrip, toolbars & text boxes)
-    '#pages .punch-page-svg',
-    '#pages > svg',
-    '#canvas > svg > g[clip-path]',
-    '#canvas svg g[id^="page-"]',
-    '#canvas > svg',
-    '#canvas',
     '.punch-viewer-content > svg',
     '.punch-viewer-content',
   ];
 
-  const isReasonableSlideBox = (r: DOMRect) => {
-    if (r.width < 220 || r.height < 120) return false;
-    const ratio = r.width / r.height;
-    if (ratio < 0.65 || ratio > 2.8) return false;
-    // Ignore invisible/clipped elements
-    if (r.right + offsetLeft <= 0 || r.bottom + offsetTop <= 0) return false;
-    if (r.left + offsetLeft >= window.innerWidth || r.top + offsetTop >= window.innerHeight) {
-      return false;
-    }
-    return true;
-  };
-
-  for (const selector of exactSlideSelectors) {
+  for (const selector of presentSelectors) {
     const el = doc.querySelector(selector);
     if (!el) continue;
-    const rawRect = el.getBoundingClientRect();
-    if (!isReasonableSlideBox(rawRect)) continue;
-
+    const raw = el.getBoundingClientRect();
     const baseRect: ViewportRect = {
-      left: rawRect.left + offsetLeft,
-      top: rawRect.top + offsetTop,
-      width: rawRect.width,
-      height: rawRect.height,
+      left: raw.left + offsetLeft,
+      top: raw.top + offsetTop,
+      width: raw.width,
+      height: raw.height,
     };
+    if (!isValidSlideRect(baseRect)) continue;
 
-    if (el instanceof SVGSVGElement) {
-      return fitViewBoxRect(baseRect, el);
-    }
-
-    const innerSvg = el.querySelector('svg');
-    if (innerSvg instanceof SVGSVGElement) {
-      const innerRect = innerSvg.getBoundingClientRect();
-      if (isReasonableSlideBox(innerRect)) {
-        return fitViewBoxRect(
-          {
-            left: innerRect.left + offsetLeft,
-            top: innerRect.top + offsetTop,
-            width: innerRect.width,
-            height: innerRect.height,
-          },
-          innerSvg,
-        );
+    const svg =
+      el instanceof SVGSVGElement ? el : el.querySelector('svg');
+    if (svg instanceof SVGSVGElement) {
+      const svgRaw = svg.getBoundingClientRect();
+      const svgRect: ViewportRect = {
+        left: svgRaw.left + offsetLeft,
+        top: svgRaw.top + offsetTop,
+        width: svgRaw.width,
+        height: svgRaw.height,
+      };
+      if (isValidSlideRect(svgRect)) {
+        // Check clipPath first (exact slide sheet inside letterboxed viewer)
+        const clipped = resolveClippedPageRect(doc, svg, offsetLeft, offsetTop);
+        if (clipped) return clipped;
+        return fitViewBoxRect(svgRect, svg, offsetLeft, offsetTop);
       }
     }
 
     return baseRect;
+  }
+
+  // 2) Editor mode exact slide SVG (excludes grey desk margin, filmstrip & toolbars)
+  const editorSvgSelectors = [
+    '#pages .punch-page-svg',
+    '#pages > svg',
+    '#canvas > svg',
+    '#canvas svg',
+  ];
+
+  for (const selector of editorSvgSelectors) {
+    const svg = doc.querySelector(selector);
+    if (!(svg instanceof SVGSVGElement)) continue;
+    const raw = svg.getBoundingClientRect();
+    const svgRect: ViewportRect = {
+      left: raw.left + offsetLeft,
+      top: raw.top + offsetTop,
+      width: raw.width,
+      height: raw.height,
+    };
+    if (!isValidSlideRect(svgRect)) continue;
+
+    // 2a) Exact clipPath page rectangle projected via CTM (most accurate in Google Slides Editor)
+    const clipped = resolveClippedPageRect(doc, svg, offsetLeft, offsetTop);
+    if (clipped) return clipped;
+
+    // 2b) Largest page-sized background <rect> inside the slide SVG
+    const bgRect = resolveSvgPageRectByBackground(svg, svgRect, offsetLeft, offsetTop);
+    if (bgRect) return bgRect;
+
+    // 2c) SVG viewBox fit fallback
+    return fitViewBoxRect(svgRect, svg, offsetLeft, offsetTop);
   }
 
   return null;
@@ -404,12 +568,13 @@ export function getSlideViewportRect(): ViewportRect {
   if (mainRect) return mainRect;
 
   // 3) Broader workspace fallback
-  for (const selector of ['#canvas-container', '#workspace-container', '.punch-viewer-container']) {
+  for (const selector of ['#canvas', '#canvas-container', '#workspace-container', '.punch-viewer-container']) {
     const el = document.querySelector<HTMLElement>(selector);
     if (!el) continue;
     const r = el.getBoundingClientRect();
-    if (r.width >= 240 && r.height >= 160) {
-      return { left: r.left, top: r.top, width: r.width, height: r.height };
+    const candidate = { left: r.left, top: r.top, width: r.width, height: r.height };
+    if (isValidSlideRect(candidate)) {
+      return candidate;
     }
   }
 
