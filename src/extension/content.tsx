@@ -69,10 +69,12 @@ function ensureHostParent(): void {
   }
 }
 
-function isEditableElement(target: EventTarget | null): boolean {
-  if (!(target instanceof HTMLElement)) return false;
-  if (target.isContentEditable) return true;
-  const tag = target.tagName.toLowerCase();
+function isEditableEvent(event: KeyboardEvent): boolean {
+  const path = typeof event.composedPath === 'function' ? event.composedPath() : [];
+  const rawTarget = path[0] ?? event.target;
+  if (!(rawTarget instanceof HTMLElement)) return false;
+  if (rawTarget.isContentEditable) return true;
+  const tag = rawTarget.tagName.toLowerCase();
   return tag === 'input' || tag === 'textarea' || tag === 'select';
 }
 
@@ -403,10 +405,12 @@ const ExtensionOverlay: React.FC<ExtensionOverlayProps> = ({ shadowRoot }) => {
   // In-page keyboard shortcut Alt+T (works even if global command isn't bound or during Google Slides)
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
+      if (isEditableEvent(e)) {
+        return;
+      }
       if (e.repeat) return;
       const isTKey = e.code === 'KeyT' || e.key.toLowerCase() === 't';
       if (e.altKey && !e.ctrlKey && !e.metaKey && !e.shiftKey && isTKey) {
-        if (isEditableElement(e.target)) return;
         e.preventDefault();
         primeAudio();
         addTimer();

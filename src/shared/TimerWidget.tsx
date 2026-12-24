@@ -64,13 +64,17 @@ export const TimerWidget: React.FC<TimerWidgetProps> = ({
   const inputRef = useRef<HTMLInputElement | null>(null);
   const dragStateRef = useRef<{
     pointerId: number;
+    startClientX: number;
+    startClientY: number;
     offsetX: number;
     offsetY: number;
+    captured: boolean;
     moved: boolean;
     lastViewportX: number;
     lastViewportY: number;
   } | null>(null);
   const lastTapRef = useRef<number>(0);
+  const editSessionRef = useRef<boolean>(false);
 
   // Smooth requestAnimationFrame loop updating both SVG ring and text readout
   useEffect(() => {
@@ -109,18 +113,29 @@ export const TimerWidget: React.FC<TimerWidgetProps> = ({
   }, [timer.status, timer.targetEndTime, timer.remainingMs, timer.durationMs]);
 
   useEffect(() => {
-    if (isEditing && inputRef.current) {
-      inputRef.current.focus();
-      inputRef.current.select();
-    }
+    if (!isEditing) return;
+    editSessionRef.current = true;
+    const focusInput = () => {
+      if (inputRef.current) {
+        inputRef.current.focus();
+        inputRef.current.select();
+      }
+    };
+    focusInput();
+    const rafId = window.requestAnimationFrame(focusInput);
+    return () => window.cancelAnimationFrame(rafId);
   }, [isEditing]);
 
   const startEditing = useCallback(() => {
+    if (editSessionRef.current) return;
+    editSessionRef.current = true;
     setDraft(formatEditableTime(computeRemainingMs(timer) || timer.durationMs));
     setIsEditing(true);
   }, [timer]);
 
   const commitEdit = useCallback(() => {
+    if (!editSessionRef.current) return;
+    editSessionRef.current = false;
     const parsed = parseTimeInput(draft);
     if (parsed !== null) {
       onUpdateDuration(timer.id, parsed);
@@ -129,18 +144,21 @@ export const TimerWidget: React.FC<TimerWidgetProps> = ({
   }, [draft, onUpdateDuration, timer.id]);
 
   const cancelEdit = useCallback(() => {
+    editSessionRef.current = false;
     setIsEditing(false);
   }, []);
 
   const handleTimePointerUp = (e: React.PointerEvent) => {
-    if (e.pointerType === 'touch') {
-      const now = Date.now();
-      if (now - lastTapRef.current < 320) {
-        e.stopPropagation();
-        startEditing();
-      }
-      lastTapRef.current = now;
+    if (isEditing) return;
+    const now = Date.now();
+    // Handles double-tap on touch AND acts as a Shadow-DOM-safe fallback for double-click
+    if (now - lastTapRef.current < 360) {
+      e.stopPropagation();
+      lastTapRef.current = 0;
+      startEditing();
+      return;
     }
+    lastTapRef.current = now;
   };
 
   const handlePointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
@@ -155,26 +173,44 @@ export const TimerWidget: React.FC<TimerWidgetProps> = ({
     const rect = rootRef.current?.getBoundingClientRect();
     if (!rect) return;
 
+    // Do NOT call setPointerCapture yet — wait until pointer moves past 4px drag threshold
+    // so click / double-click events always reach the inner time display cleanly.
     dragStateRef.current = {
       pointerId: e.pointerId,
+      startClientX: e.clientX,
+      startClientY: e.clientY,
       offsetX: e.clientX - rect.left,
       offsetY: e.clientY - rect.top,
+      captured: false,
       moved: false,
       lastViewportX: rect.left,
       lastViewportY: rect.top,
     };
-
-    try {
-      e.currentTarget.setPointerCapture(e.pointerId);
-    } catch {
-      // Ignore pointer capture issues in synthetic events.
-    }
-    setIsDragging(true);
   };
 
   const handlePointerMove = (e: React.PointerEvent<HTMLDivElement>) => {
     const drag = dragStateRef.current;
     if (!drag || drag.pointerId !== e.pointerId) return;
+
+    if (!drag.moved) {
+      const dist = Math.hypot(
+        e.clientX - drag.startClientX,
+        e.clientY - drag.startClientY,
+      );
+      if (dist < 4) {
+        return;
+      }
+      drag.moved = true;
+      if (!drag.captured) {
+        drag.captured = true;
+        try {
+          e.currentTarget.setPointerCapture(e.pointerId);
+        } catch {
+          // Ignore pointer capture issues in synthetic events.
+        }
+      }
+      setIsDragging(true);
+    }
 
     const clamped = clampPosition(
       e.clientX - drag.offsetX,
@@ -182,7 +218,6 @@ export const TimerWidget: React.FC<TimerWidgetProps> = ({
       WIDGET_SIZE,
       WIDGET_SIZE,
     );
-    drag.moved = true;
     drag.lastViewportX = clamped.x;
     drag.lastViewportY = clamped.y;
 
@@ -202,16 +237,19 @@ export const TimerWidget: React.FC<TimerWidgetProps> = ({
   const finishDrag = (e: React.PointerEvent<HTMLDivElement>) => {
     const drag = dragStateRef.current;
     if (!drag || drag.pointerId !== e.pointerId) return;
-    try {
-      e.currentTarget.releasePointerCapture(e.pointerId);
-    } catch {
-      // Ignore.
+    if (drag.captured) {
+      try {
+        e.currentTarget.releasePointerCapture(e.pointerId);
+      } catch {
+        // Ignore.
+      }
     }
     dragStateRef.current = null;
-    setIsDragging(false);
-
-    if (drag.moved && onDragEnd) {
-      onDragEnd(timer.id, { x: drag.lastViewportX, y: drag.lastViewportY });
+    if (drag.moved) {
+      setIsDragging(false);
+      if (onDragEnd) {
+        onDragEnd(timer.id, { x: drag.lastViewportX, y: drag.lastViewportY });
+      }
     }
   };
 
@@ -366,10 +404,18 @@ export const TimerWidget: React.FC<TimerWidgetProps> = ({
         <div
           className="mt-center"
           onDoubleClick={(e) => {
+            e.preventDefault();
             e.stopPropagation();
             startEditing();
           }}
           onPointerUp={handleTimePointerUp}
+          onClick={(e) => {
+            if (e.detail >= 2 && !isEditing) {
+              e.preventDefault();
+              e.stopPropagation();
+              startEditing();
+            }
+          }}
           title="Doppelklick zum Bearbeiten"
         >
           {isEditing ? (
@@ -382,6 +428,9 @@ export const TimerWidget: React.FC<TimerWidgetProps> = ({
               value={draft}
               onChange={(e) => setDraft(e.target.value)}
               onBlur={commitEdit}
+              onPointerDown={(e) => e.stopPropagation()}
+              onMouseDown={(e) => e.stopPropagation()}
+              onClick={(e) => e.stopPropagation()}
               onKeyDown={(e) => {
                 if (e.key === 'Enter') {
                   e.preventDefault();
@@ -391,6 +440,15 @@ export const TimerWidget: React.FC<TimerWidgetProps> = ({
                   cancelEdit();
                 }
                 e.stopPropagation();
+                e.nativeEvent.stopImmediatePropagation();
+              }}
+              onKeyUp={(e) => {
+                e.stopPropagation();
+                e.nativeEvent.stopImmediatePropagation();
+              }}
+              onKeyPress={(e) => {
+                e.stopPropagation();
+                e.nativeEvent.stopImmediatePropagation();
               }}
             />
           ) : (
