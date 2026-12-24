@@ -272,29 +272,144 @@ export interface ViewportRect {
   height: number;
 }
 
-/**
- * Returns the active slide canvas bounding box when detectable, or full viewport as fallback.
- */
-export function getSlideViewportRect(): ViewportRect {
-  const candidates = [
+function fitViewBoxRect(rect: ViewportRect, svgEl: SVGSVGElement | null): ViewportRect {
+  if (!svgEl) return rect;
+  const vb = svgEl.viewBox?.baseVal;
+  if (!vb || vb.width <= 0 || vb.height <= 0) return rect;
+
+  const boxRatio = rect.width / rect.height;
+  const vbRatio = vb.width / vb.height;
+  // If aspect ratios differ meaningfully (e.g. letterboxed fullscreen SVG), compute exact inner slide box
+  if (Math.abs(boxRatio - vbRatio) < 0.01) {
+    return rect;
+  }
+
+  const scale = Math.min(rect.width / vb.width, rect.height / vb.height);
+  const fittedWidth = vb.width * scale;
+  const fittedHeight = vb.height * scale;
+  return {
+    left: rect.left + (rect.width - fittedWidth) / 2,
+    top: rect.top + (rect.height - fittedHeight) / 2,
+    width: fittedWidth,
+    height: fittedHeight,
+  };
+}
+
+function findSlideRectInDocument(
+  doc: Document,
+  offsetLeft = 0,
+  offsetTop = 0,
+): ViewportRect | null {
+  // Ordered strictly from exact rendered slide page surface -> broader viewer container
+  const exactSlideSelectors = [
+    // Present mode exact slide SVG/page
+    '.punch-viewer-svgpage-svgcontainer > svg',
     '.punch-viewer-svgpage-svgcontainer',
+    '.punch-viewer-svgpage',
+    // Editor mode exact slide page surface (excludes grey desk margin, filmstrip, toolbars & text boxes)
+    '#pages .punch-page-svg',
+    '#pages > svg',
+    '#canvas > svg > g[clip-path]',
+    '#canvas svg g[id^="page-"]',
+    '#canvas > svg',
+    '#canvas',
+    '.punch-viewer-content > svg',
     '.punch-viewer-content',
-    'iframe.punch-present-iframe',
-    '#canvas-container',
-    '#workspace-container',
   ];
 
-  for (const selector of candidates) {
+  const isReasonableSlideBox = (r: DOMRect) => {
+    if (r.width < 220 || r.height < 120) return false;
+    const ratio = r.width / r.height;
+    if (ratio < 0.65 || ratio > 2.8) return false;
+    // Ignore invisible/clipped elements
+    if (r.right + offsetLeft <= 0 || r.bottom + offsetTop <= 0) return false;
+    if (r.left + offsetLeft >= window.innerWidth || r.top + offsetTop >= window.innerHeight) {
+      return false;
+    }
+    return true;
+  };
+
+  for (const selector of exactSlideSelectors) {
+    const el = doc.querySelector(selector);
+    if (!el) continue;
+    const rawRect = el.getBoundingClientRect();
+    if (!isReasonableSlideBox(rawRect)) continue;
+
+    const baseRect: ViewportRect = {
+      left: rawRect.left + offsetLeft,
+      top: rawRect.top + offsetTop,
+      width: rawRect.width,
+      height: rawRect.height,
+    };
+
+    if (el instanceof SVGSVGElement) {
+      return fitViewBoxRect(baseRect, el);
+    }
+
+    const innerSvg = el.querySelector('svg');
+    if (innerSvg instanceof SVGSVGElement) {
+      const innerRect = innerSvg.getBoundingClientRect();
+      if (isReasonableSlideBox(innerRect)) {
+        return fitViewBoxRect(
+          {
+            left: innerRect.left + offsetLeft,
+            top: innerRect.top + offsetTop,
+            width: innerRect.width,
+            height: innerRect.height,
+          },
+          innerSvg,
+        );
+      }
+    }
+
+    return baseRect;
+  }
+
+  return null;
+}
+
+/**
+ * Returns the exact active Google Slides page rectangle (without grey editor margins
+ * or black fullscreen letterbox bars), falling back to the full viewport if undetectable.
+ */
+export function getSlideViewportRect(): ViewportRect {
+  // 1) Check same-origin Present mode iframe first if visible
+  const iframe = document.querySelector<HTMLIFrameElement>('iframe.punch-present-iframe');
+  if (iframe) {
+    const iframeRect = iframe.getBoundingClientRect();
+    if (iframeRect.width >= 200 && iframeRect.height >= 140) {
+      try {
+        if (iframe.contentDocument) {
+          const inner = findSlideRectInDocument(
+            iframe.contentDocument,
+            iframeRect.left,
+            iframeRect.top,
+          );
+          if (inner) return inner;
+        }
+      } catch {
+        // Cross-origin iframe; fall back to iframe bounding rect below.
+      }
+      return {
+        left: iframeRect.left,
+        top: iframeRect.top,
+        width: iframeRect.width,
+        height: iframeRect.height,
+      };
+    }
+  }
+
+  // 2) Check main document (Editor mode or direct Present mode)
+  const mainRect = findSlideRectInDocument(document);
+  if (mainRect) return mainRect;
+
+  // 3) Broader workspace fallback
+  for (const selector of ['#canvas-container', '#workspace-container', '.punch-viewer-container']) {
     const el = document.querySelector<HTMLElement>(selector);
     if (!el) continue;
-    const rect = el.getBoundingClientRect();
-    if (rect.width >= 240 && rect.height >= 160) {
-      return {
-        left: rect.left,
-        top: rect.top,
-        width: rect.width,
-        height: rect.height,
-      };
+    const r = el.getBoundingClientRect();
+    if (r.width >= 240 && r.height >= 160) {
+      return { left: r.left, top: r.top, width: r.width, height: r.height };
     }
   }
 
@@ -304,6 +419,16 @@ export function getSlideViewportRect(): ViewportRect {
     width: window.innerWidth,
     height: window.innerHeight,
   };
+}
+
+export function rectsDiffer(a: ViewportRect | null, b: ViewportRect): boolean {
+  if (!a) return true;
+  return (
+    Math.abs(a.left - b.left) > 0.75 ||
+    Math.abs(a.top - b.top) > 0.75 ||
+    Math.abs(a.width - b.width) > 0.75 ||
+    Math.abs(a.height - b.height) > 0.75
+  );
 }
 
 /**

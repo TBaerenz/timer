@@ -8,6 +8,7 @@ import type {
 } from '../shared/types';
 import {
   DEFAULT_DURATION_MS,
+  WIDGET_SIZE,
   clampPosition,
   computeRemainingMs,
   createTimer,
@@ -21,7 +22,9 @@ import {
   doesTimerMatchSlide,
   getPageContext,
   getSlideViewportRect,
+  rectsDiffer,
   subscribeSlideChange,
+  type ViewportRect,
 } from './slideDetector';
 import { findScrollContainerAt, getScrollOffsets } from './scrollAnchor';
 import { loadTimersForContext, saveTimersForContext } from './storage';
@@ -97,6 +100,7 @@ const ExtensionOverlay: React.FC<ExtensionOverlayProps> = ({ shadowRoot }) => {
 
   const timersRef = useRef<TimerRecord[]>(timers);
   const slideRef = useRef(currentSlide);
+  const lastSlideRectRef = useRef<ViewportRect | null>(null);
   const scrollContainersRef = useRef<Map<string, Element | null>>(new Map());
   const draggingIdsRef = useRef<Set<string>>(new Set());
   const lastSpawnAtRef = useRef<number>(0);
@@ -138,20 +142,48 @@ const ExtensionOverlay: React.FC<ExtensionOverlayProps> = ({ shadowRoot }) => {
     };
   }, []);
 
-  // Direct 60/120fps DOM update on scroll (zero React re-render lag)
+  const getSlidePinnedViewportPos = useCallback(
+    (timer: TimerRecord, rect: ViewportRect): TimerPosition => {
+      const relX = timer.pinState.slideRelX ?? 0.5;
+      const relY = timer.pinState.slideRelY ?? 0.5;
+      const targetCenterX = rect.left + relX * rect.width;
+      const targetCenterY = rect.top + relY * rect.height;
+      return clampPosition(
+        targetCenterX - WIDGET_SIZE / 2,
+        targetCenterY - WIDGET_SIZE / 2,
+        WIDGET_SIZE,
+        WIDGET_SIZE,
+        4,
+      );
+    },
+    [],
+  );
+
+  // Direct 60/120fps DOM update for BOTH page-pinned (scroll) and slide-pinned (zoom/resize/Present exit)
   const applyScrollPositions = useCallback(() => {
+    const slideRect = context.type === 'slides' ? getSlideViewportRect() : null;
+    if (slideRect) {
+      lastSlideRectRef.current = slideRect;
+    }
+
     for (const timer of timersRef.current) {
-      if (timer.pinState.mode !== 'page') continue;
       if (draggingIdsRef.current.has(timer.id)) continue;
       const el = shadowRoot.querySelector<HTMLElement>(
         `[data-minitimer-id="${timer.id}"]`,
       );
       if (!el) continue;
-      const pos = getPagePinnedViewportPos(timer);
-      el.style.left = `${pos.x}px`;
-      el.style.top = `${pos.y}px`;
+
+      if (timer.pinState.mode === 'page') {
+        const pos = getPagePinnedViewportPos(timer);
+        el.style.left = `${pos.x}px`;
+        el.style.top = `${pos.y}px`;
+      } else if (timer.pinState.mode === 'slide' && slideRect) {
+        const pos = getSlidePinnedViewportPos(timer, slideRect);
+        el.style.left = `${pos.x}px`;
+        el.style.top = `${pos.y}px`;
+      }
     }
-  }, [getPagePinnedViewportPos, shadowRoot]);
+  }, [context.type, getPagePinnedViewportPos, getSlidePinnedViewportPos, shadowRoot]);
 
   // Initial load from chrome.storage.local (merges any timers queued before hydration finished)
   useEffect(() => {
@@ -208,16 +240,33 @@ const ExtensionOverlay: React.FC<ExtensionOverlayProps> = ({ shadowRoot }) => {
     };
   }, [context.key]);
 
-  // Subscribe to Google Slides navigation (Editor + Present/Fullscreen)
+  // Subscribe to Google Slides navigation AND continuous slide geometry tracking
+  // (catches zoom, filmstrip toggle, toolbar resize, and exiting/entering Present mode)
   useEffect(() => {
     if (context.type !== 'slides') return;
-    return subscribeSlideChange((info) => {
+    const unsubscribeSlides = subscribeSlideChange((info) => {
       setCurrentSlide({ id: info.id, index: info.index });
+      window.requestAnimationFrame(applyScrollPositions);
     });
-  }, [context.type]);
+
+    const rectPollId = window.setInterval(() => {
+      const nextRect = getSlideViewportRect();
+      if (rectsDiffer(lastSlideRectRef.current, nextRect)) {
+        lastSlideRectRef.current = nextRect;
+        applyScrollPositions();
+      }
+    }, 120);
+
+    return () => {
+      unsubscribeSlides();
+      window.clearInterval(rectPollId);
+    };
+  }, [applyScrollPositions, context.type]);
 
   // Move host into/out of fullscreen Top Layer when entering/exiting Google Slides Present mode
+  // and settle slide coordinates over the next 600ms while Google Slides animates its layout.
   useEffect(() => {
+    const timeouts: number[] = [];
     const onFullscreenChange = () => {
       ensureHostParent();
       if (context.type === 'slides') {
@@ -226,6 +275,18 @@ const ExtensionOverlay: React.FC<ExtensionOverlayProps> = ({ shadowRoot }) => {
       }
       setViewportVersion((v) => v + 1);
       window.requestAnimationFrame(applyScrollPositions);
+      for (const delay of [80, 220, 450, 700]) {
+        const id = window.setTimeout(() => {
+          ensureHostParent();
+          if (context.type === 'slides') {
+            const latest = detectCurrentSlide();
+            setCurrentSlide({ id: latest.id, index: latest.index });
+          }
+          setViewportVersion((v) => v + 1);
+          applyScrollPositions();
+        }, delay);
+        timeouts.push(id);
+      }
     };
     ensureHostParent();
     document.addEventListener('fullscreenchange', onFullscreenChange);
@@ -233,6 +294,7 @@ const ExtensionOverlay: React.FC<ExtensionOverlayProps> = ({ shadowRoot }) => {
     return () => {
       document.removeEventListener('fullscreenchange', onFullscreenChange);
       document.removeEventListener('webkitfullscreenchange', onFullscreenChange);
+      for (const id of timeouts) window.clearTimeout(id);
     };
   }, [applyScrollPositions, context.type]);
 
@@ -443,10 +505,7 @@ const ExtensionOverlay: React.FC<ExtensionOverlayProps> = ({ shadowRoot }) => {
               scrollContainersRef.current.delete(t.id);
             } else if (t.pinState.mode === 'slide') {
               const rect = getSlideViewportRect();
-              visiblePos = clampPosition(
-                rect.left + (t.pinState.slideRelX ?? 0.5) * rect.width,
-                rect.top + (t.pinState.slideRelY ?? 0.5) * rect.height,
-              );
+              visiblePos = getSlidePinnedViewportPos(t, rect);
             }
             return {
               ...t,
@@ -455,14 +514,16 @@ const ExtensionOverlay: React.FC<ExtensionOverlayProps> = ({ shadowRoot }) => {
             };
           }
 
-          // Pin contextually: Google Slides -> slide pinning (stores both slideId and slideIndex)
+          // Pin contextually: Google Slides -> anchor widget CENTER relative to exact slide rect
           if (context.type === 'slides') {
             const detected = detectCurrentSlide();
             const slideId = detected.id || slideRef.current.id || 'slide-default';
             const slideIndex = detected.index ?? slideRef.current.index ?? undefined;
             const rect = getSlideViewportRect();
-            const relX = rect.width > 0 ? (t.position.x - rect.left) / rect.width : 0.5;
-            const relY = rect.height > 0 ? (t.position.y - rect.top) / rect.height : 0.5;
+            const centerX = t.position.x + WIDGET_SIZE / 2;
+            const centerY = t.position.y + WIDGET_SIZE / 2;
+            const relX = rect.width > 0 ? (centerX - rect.left) / rect.width : 0.5;
+            const relY = rect.height > 0 ? (centerY - rect.top) / rect.height : 0.5;
             return {
               ...t,
               pinState: {
@@ -532,13 +593,15 @@ const ExtensionOverlay: React.FC<ExtensionOverlayProps> = ({ shadowRoot }) => {
         }
         if (t.pinState.mode === 'slide') {
           const rect = getSlideViewportRect();
+          const centerX = viewportPos.x + WIDGET_SIZE / 2;
+          const centerY = viewportPos.y + WIDGET_SIZE / 2;
           return {
             ...t,
             position: viewportPos,
             pinState: {
               ...t.pinState,
-              slideRelX: rect.width > 0 ? (viewportPos.x - rect.left) / rect.width : 0.5,
-              slideRelY: rect.height > 0 ? (viewportPos.y - rect.top) / rect.height : 0.5,
+              slideRelX: rect.width > 0 ? (centerX - rect.left) / rect.width : 0.5,
+              slideRelY: rect.height > 0 ? (centerY - rect.top) / rect.height : 0.5,
             },
           };
         }
@@ -625,10 +688,7 @@ const ExtensionOverlay: React.FC<ExtensionOverlayProps> = ({ shadowRoot }) => {
         if (timer.pinState.mode === 'page') {
           coords = getPagePinnedViewportPos(timer);
         } else if (timer.pinState.mode === 'slide' && slideRect) {
-          coords = clampPosition(
-            slideRect.left + (timer.pinState.slideRelX ?? 0.5) * slideRect.width,
-            slideRect.top + (timer.pinState.slideRelY ?? 0.5) * slideRect.height,
-          );
+          coords = getSlidePinnedViewportPos(timer, slideRect);
         }
 
         const pinLabel =
