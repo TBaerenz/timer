@@ -126,17 +126,24 @@ export const TimerWidget: React.FC<TimerWidgetProps> = ({
     return () => window.cancelAnimationFrame(rafId);
   }, [isEditing]);
 
+  const dragCleanupRef = useRef<(() => void) | null>(null);
+
   const cancelPendingDrag = useCallback(() => {
-    const drag = dragStateRef.current;
-    if (drag?.captured && rootRef.current) {
-      try {
-        rootRef.current.releasePointerCapture(drag.pointerId);
-      } catch {
-        // Ignore.
-      }
+    if (dragCleanupRef.current) {
+      dragCleanupRef.current();
+      dragCleanupRef.current = null;
     }
     dragStateRef.current = null;
     setIsDragging(false);
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      if (dragCleanupRef.current) {
+        dragCleanupRef.current();
+        dragCleanupRef.current = null;
+      }
+    };
   }, []);
 
   const startEditing = useCallback(() => {
@@ -187,9 +194,9 @@ export const TimerWidget: React.FC<TimerWidgetProps> = ({
     const rect = rootRef.current?.getBoundingClientRect();
     if (!rect) return;
 
-    // Do NOT call setPointerCapture yet — wait until pointer moves past 4px drag threshold
-    // so click / double-click events always reach the inner time display cleanly.
-    dragStateRef.current = {
+    cancelPendingDrag();
+
+    const drag = {
       pointerId: e.pointerId,
       startClientX: e.clientX,
       startClientY: e.clientY,
@@ -200,71 +207,78 @@ export const TimerWidget: React.FC<TimerWidgetProps> = ({
       lastViewportX: rect.left,
       lastViewportY: rect.top,
     };
-  };
+    dragStateRef.current = drag;
 
-  const handlePointerMove = (e: React.PointerEvent<HTMLDivElement>) => {
-    const drag = dragStateRef.current;
-    if (!drag || drag.pointerId !== e.pointerId) return;
+    const onWindowPointerMove = (moveEvent: PointerEvent) => {
+      const current = dragStateRef.current;
+      if (!current || current.pointerId !== moveEvent.pointerId) return;
 
-    if (!drag.moved) {
-      const dist = Math.hypot(
-        e.clientX - drag.startClientX,
-        e.clientY - drag.startClientY,
-      );
-      if (dist < 6) {
-        return;
+      if (!current.moved) {
+        const dist = Math.hypot(
+          moveEvent.clientX - current.startClientX,
+          moveEvent.clientY - current.startClientY,
+        );
+        if (dist < 6) {
+          return;
+        }
+        current.moved = true;
+        setIsDragging(true);
       }
-      drag.moved = true;
-      if (!drag.captured) {
-        drag.captured = true;
-        try {
-          e.currentTarget.setPointerCapture(e.pointerId);
-        } catch {
-          // Ignore pointer capture issues in synthetic events.
+
+      const clamped = clampPosition(
+        moveEvent.clientX - current.offsetX,
+        moveEvent.clientY - current.offsetY,
+        WIDGET_SIZE,
+        WIDGET_SIZE,
+      );
+      current.lastViewportX = clamped.x;
+      current.lastViewportY = clamped.y;
+
+      if (onDragMove) {
+        onDragMove(timer.id, clamped);
+      } else if (rootRef.current) {
+        if (positioning === 'absolute') {
+          rootRef.current.style.left = `${clamped.x + window.scrollX}px`;
+          rootRef.current.style.top = `${clamped.y + window.scrollY}px`;
+        } else {
+          rootRef.current.style.left = `${clamped.x}px`;
+          rootRef.current.style.top = `${clamped.y}px`;
         }
       }
-      setIsDragging(true);
-    }
+    };
 
-    const clamped = clampPosition(
-      e.clientX - drag.offsetX,
-      e.clientY - drag.offsetY,
-      WIDGET_SIZE,
-      WIDGET_SIZE,
-    );
-    drag.lastViewportX = clamped.x;
-    drag.lastViewportY = clamped.y;
+    const finishWindowDrag = (upEvent?: PointerEvent) => {
+      const current = dragStateRef.current;
+      if (!current) return;
+      if (upEvent && current.pointerId !== upEvent.pointerId) return;
 
-    if (onDragMove) {
-      onDragMove(timer.id, clamped);
-    } else if (rootRef.current) {
-      if (positioning === 'absolute') {
-        rootRef.current.style.left = `${clamped.x + window.scrollX}px`;
-        rootRef.current.style.top = `${clamped.y + window.scrollY}px`;
-      } else {
-        rootRef.current.style.left = `${clamped.x}px`;
-        rootRef.current.style.top = `${clamped.y}px`;
+      if (dragCleanupRef.current) {
+        dragCleanupRef.current();
+        dragCleanupRef.current = null;
       }
-    }
-  };
+      dragStateRef.current = null;
 
-  const finishDrag = (e: React.PointerEvent<HTMLDivElement>) => {
-    const drag = dragStateRef.current;
-    if (!drag || drag.pointerId !== e.pointerId) return;
-    if (drag.captured) {
-      try {
-        e.currentTarget.releasePointerCapture(e.pointerId);
-      } catch {
-        // Ignore.
+      if (current.moved) {
+        setIsDragging(false);
+        if (onDragEnd) {
+          onDragEnd(timer.id, { x: current.lastViewportX, y: current.lastViewportY });
+        }
       }
-    }
-    dragStateRef.current = null;
-    if (drag.moved) {
-      setIsDragging(false);
-      if (onDragEnd) {
-        onDragEnd(timer.id, { x: drag.lastViewportX, y: drag.lastViewportY });
-      }
-    }
+    };
+
+    const onWindowBlur = () => finishWindowDrag();
+
+    window.addEventListener('pointermove', onWindowPointerMove, true);
+    window.addEventListener('pointerup', finishWindowDrag, true);
+    window.addEventListener('pointercancel', finishWindowDrag, true);
+    window.addEventListener('blur', onWindowBlur);
+
+    dragCleanupRef.current = () => {
+      window.removeEventListener('pointermove', onWindowPointerMove, true);
+      window.removeEventListener('pointerup', finishWindowDrag, true);
+      window.removeEventListener('pointercancel', finishWindowDrag, true);
+      window.removeEventListener('blur', onWindowBlur);
+    };
   };
 
   const formatted = formatTime(displayMs, true);
@@ -317,9 +331,6 @@ export const TimerWidget: React.FC<TimerWidgetProps> = ({
       role="group"
       aria-label={`MiniTimer ${formatted}`}
       onPointerDown={handlePointerDown}
-      onPointerMove={handlePointerMove}
-      onPointerUp={finishDrag}
-      onPointerCancel={finishDrag}
     >
       {/* Outer SVG progress ring */}
       <svg className="mt-ring-svg" viewBox="0 0 176 176" aria-hidden="true">
