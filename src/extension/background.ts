@@ -1,3 +1,30 @@
+async function sendSpawnWithRetry(tabId: number): Promise<void> {
+  const delays = [0, 80, 180, 350];
+  let injected = false;
+
+  for (const delay of delays) {
+    if (delay > 0) {
+      await new Promise((r) => setTimeout(r, delay));
+    }
+    try {
+      await chrome.tabs.sendMessage(tabId, { type: 'MINITIMER_ADD_TIMER' });
+      return;
+    } catch {
+      if (!injected) {
+        injected = true;
+        try {
+          await chrome.scripting.executeScript({
+            target: { tabId },
+            files: ['content.js'],
+          });
+        } catch {
+          return;
+        }
+      }
+    }
+  }
+}
+
 async function sendSpawnToActiveTab(): Promise<void> {
   const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
   if (!tab?.id) return;
@@ -14,21 +41,7 @@ async function sendSpawnToActiveTab(): Promise<void> {
     return;
   }
 
-  try {
-    await chrome.tabs.sendMessage(tab.id, { type: 'MINITIMER_ADD_TIMER' });
-  } catch {
-    // Content script wasn't loaded on an already-open tab; inject and retry.
-    try {
-      await chrome.scripting.executeScript({
-        target: { tabId: tab.id },
-        files: ['content.js'],
-      });
-      await new Promise((r) => setTimeout(r, 80));
-      await chrome.tabs.sendMessage(tab.id, { type: 'MINITIMER_ADD_TIMER' });
-    } catch {
-      // Tab does not allow scripting; ignore gracefully.
-    }
-  }
+  await sendSpawnWithRetry(tab.id);
 }
 
 chrome.runtime.onInstalled.addListener(() => {

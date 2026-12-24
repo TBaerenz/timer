@@ -27,6 +27,20 @@ import { findScrollContainerAt, getScrollOffsets } from './scrollAnchor';
 import { loadTimersForContext, saveTimersForContext } from './storage';
 
 const HOST_ID = 'minitimer-extension-root';
+const PING_EVENT = 'minitimer-ping';
+const ALIVE_ATTR = 'data-mt-alive';
+
+type MessageHandler = (message: ExtensionMessage) => unknown;
+
+interface RuntimeBridge {
+  handleMessage: MessageHandler | null;
+  pendingAdds: Array<number | undefined>;
+}
+
+const runtimeBridge: RuntimeBridge = {
+  handleMessage: null,
+  pendingAdds: [],
+};
 
 function getFullscreenElement(): Element | null {
   return (
@@ -57,6 +71,14 @@ function isEditableElement(target: EventTarget | null): boolean {
   if (target.isContentEditable) return true;
   const tag = target.tagName.toLowerCase();
   return tag === 'input' || tag === 'textarea' || tag === 'select';
+}
+
+function isRuntimeValid(): boolean {
+  try {
+    return typeof chrome !== 'undefined' && Boolean(chrome.runtime?.id);
+  } catch {
+    return false;
+  }
 }
 
 interface ExtensionOverlayProps {
@@ -109,7 +131,6 @@ const ExtensionOverlay: React.FC<ExtensionOverlayProps> = ({ shadowRoot }) => {
       };
     }
 
-    // Legacy fallback using stored pageX/pageY
     const docScroll = getScrollOffsets(null);
     return {
       x: Math.round((timer.pinState.pageX ?? timer.position.x + docScroll.x) - docScroll.x),
@@ -117,7 +138,7 @@ const ExtensionOverlay: React.FC<ExtensionOverlayProps> = ({ shadowRoot }) => {
     };
   }, []);
 
-  // Direct 60/120fps DOM update on scroll (no React re-render overhead)
+  // Direct 60/120fps DOM update on scroll (zero React re-render lag)
   const applyScrollPositions = useCallback(() => {
     for (const timer of timersRef.current) {
       if (timer.pinState.mode !== 'page') continue;
@@ -132,12 +153,17 @@ const ExtensionOverlay: React.FC<ExtensionOverlayProps> = ({ shadowRoot }) => {
     }
   }, [getPagePinnedViewportPos, shadowRoot]);
 
-  // Initial load from chrome.storage.local
+  // Initial load from chrome.storage.local (merges any timers queued before hydration finished)
   useEffect(() => {
     let active = true;
     loadTimersForContext(context.key).then((saved) => {
       if (!active) return;
-      setTimers(saved);
+      setTimers((prev) => {
+        if (prev.length === 0) return saved;
+        const existingIds = new Set(prev.map((t) => t.id));
+        const merged = [...saved.filter((t) => !existingIds.has(t.id)), ...prev];
+        return merged;
+      });
       setHydrated(true);
     });
     return () => {
@@ -157,7 +183,7 @@ const ExtensionOverlay: React.FC<ExtensionOverlayProps> = ({ shadowRoot }) => {
 
   // Keep multiple tabs of the same presentation/site in sync (e.g. Edit tab + Present tab)
   useEffect(() => {
-    if (typeof chrome === 'undefined' || !chrome.storage?.onChanged) return;
+    if (!isRuntimeValid() || !chrome.storage?.onChanged) return;
     const targetKey = `minitimer_v1::${context.key}`;
     const listener = (
       changes: Record<string, chrome.storage.StorageChange>,
@@ -173,7 +199,13 @@ const ExtensionOverlay: React.FC<ExtensionOverlayProps> = ({ shadowRoot }) => {
       setTimers(nextTimers);
     };
     chrome.storage.onChanged.addListener(listener);
-    return () => chrome.storage.onChanged.removeListener(listener);
+    return () => {
+      try {
+        chrome.storage.onChanged.removeListener(listener);
+      } catch {
+        // Ignore invalidated context errors on cleanup.
+      }
+    };
   }, [context.key]);
 
   // Subscribe to Google Slides navigation (Editor + Present/Fullscreen)
@@ -296,11 +328,22 @@ const ExtensionOverlay: React.FC<ExtensionOverlayProps> = ({ shadowRoot }) => {
     return newTimer;
   }, []);
 
+  // Flush any timers queued by messages arriving before React finished mounting
+  useEffect(() => {
+    if (runtimeBridge.pendingAdds.length > 0) {
+      const queued = runtimeBridge.pendingAdds.splice(0);
+      for (const durationMs of queued) {
+        addTimer({ durationMs });
+      }
+    }
+  }, [addTimer]);
+
   // In-page keyboard shortcut Alt+T (works even if global command isn't bound or during Google Slides)
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.repeat) return;
-      if (e.altKey && !e.ctrlKey && !e.metaKey && !e.shiftKey && e.code === 'KeyT') {
+      const isTKey = e.code === 'KeyT' || e.key.toLowerCase() === 't';
+      if (e.altKey && !e.ctrlKey && !e.metaKey && !e.shiftKey && isTKey) {
         if (isEditableElement(e.target)) return;
         e.preventDefault();
         primeAudio();
@@ -395,10 +438,8 @@ const ExtensionOverlay: React.FC<ExtensionOverlayProps> = ({ shadowRoot }) => {
           if (t.pinState.mode !== 'none') {
             let visiblePos = t.position;
             if (t.pinState.mode === 'page') {
-              visiblePos = clampPosition(
-                getPagePinnedViewportPos(t).x,
-                getPagePinnedViewportPos(t).y,
-              );
+              const livePos = getPagePinnedViewportPos(t);
+              visiblePos = clampPosition(livePos.x, livePos.y);
               scrollContainersRef.current.delete(t.id);
             } else if (t.pinState.mode === 'slide') {
               const rect = getSlideViewportRect();
@@ -509,20 +550,12 @@ const ExtensionOverlay: React.FC<ExtensionOverlayProps> = ({ shadowRoot }) => {
     );
   }, []);
 
-  // Chrome Extension messaging API (popup / background command <-> content script)
+  // Wire live React callbacks into the synchronously registered chrome.runtime.onMessage bridge
   useEffect(() => {
-    if (typeof chrome === 'undefined' || !chrome.runtime?.onMessage) return;
-
-    const listener = (
-      message: ExtensionMessage,
-      _sender: chrome.runtime.MessageSender,
-      sendResponse: (response: unknown) => void,
-    ) => {
+    runtimeBridge.handleMessage = (message: ExtensionMessage) => {
       switch (message.type) {
-        case 'MINITIMER_ENSURE_LOADED': {
-          sendResponse({ ok: true });
-          return false;
-        }
+        case 'MINITIMER_ENSURE_LOADED':
+          return { ok: true };
         case 'MINITIMER_GET_STATE': {
           const response: ExtensionStateResponse = {
             contextType: context.type,
@@ -530,11 +563,11 @@ const ExtensionOverlay: React.FC<ExtensionOverlayProps> = ({ shadowRoot }) => {
             slideId: slideRef.current.id,
             timers: timersRef.current,
           };
-          sendResponse(response);
-          return false;
+          return response;
         }
         case 'MINITIMER_ADD_TIMER': {
           primeAudio();
+          ensureHostParent();
           const created = addTimer({ durationMs: message.durationMs });
           const nextTimers = created
             ? [...timersRef.current, created]
@@ -545,36 +578,25 @@ const ExtensionOverlay: React.FC<ExtensionOverlayProps> = ({ shadowRoot }) => {
             slideId: slideRef.current.id,
             timers: nextTimers,
           };
-          sendResponse(response);
-          return false;
+          return response;
         }
-        case 'MINITIMER_REMOVE_TIMER': {
-          if (message.timerId) {
-            handleClose(message.timerId);
-          }
-          sendResponse({ ok: true });
-          return false;
-        }
-        case 'MINITIMER_TOGGLE_TIMER': {
-          if (message.timerId) {
-            handleStartPause(message.timerId);
-          }
-          sendResponse({ ok: true });
-          return false;
-        }
-        case 'MINITIMER_CLEAR_ALL': {
+        case 'MINITIMER_REMOVE_TIMER':
+          if (message.timerId) handleClose(message.timerId);
+          return { ok: true };
+        case 'MINITIMER_TOGGLE_TIMER':
+          if (message.timerId) handleStartPause(message.timerId);
+          return { ok: true };
+        case 'MINITIMER_CLEAR_ALL':
           scrollContainersRef.current.clear();
           setTimers([]);
-          sendResponse({ ok: true });
-          return false;
-        }
+          return { ok: true };
         default:
-          return false;
+          return { ok: false };
       }
     };
-
-    chrome.runtime.onMessage.addListener(listener);
-    return () => chrome.runtime.onMessage.removeListener(listener);
+    return () => {
+      runtimeBridge.handleMessage = null;
+    };
   }, [addTimer, context.key, context.type, handleClose, handleStartPause]);
 
   // Compute render coordinates (depends on viewportVersion so resize/fullscreen updates coords)
@@ -642,15 +664,72 @@ const ExtensionOverlay: React.FC<ExtensionOverlayProps> = ({ shadowRoot }) => {
   );
 };
 
+function registerSyncMessageBridge(): void {
+  if (!isRuntimeValid() || !chrome.runtime?.onMessage) return;
+
+  chrome.runtime.onMessage.addListener((message: ExtensionMessage, _sender, sendResponse) => {
+    if (runtimeBridge.handleMessage) {
+      sendResponse(runtimeBridge.handleMessage(message));
+      return false;
+    }
+
+    // React hasn't finished its first effect yet; handle immediately so callers never hit a race.
+    if (message.type === 'MINITIMER_ENSURE_LOADED') {
+      sendResponse({ ok: true });
+      return false;
+    }
+    if (message.type === 'MINITIMER_ADD_TIMER') {
+      runtimeBridge.pendingAdds.push(message.durationMs);
+      const ctx = getPageContext();
+      sendResponse({
+        contextType: ctx.type,
+        contextKey: ctx.key,
+        slideId: ctx.slideId,
+        timers: [],
+      } satisfies ExtensionStateResponse);
+      return false;
+    }
+    if (message.type === 'MINITIMER_GET_STATE') {
+      const ctx = getPageContext();
+      sendResponse({
+        contextType: ctx.type,
+        contextKey: ctx.key,
+        slideId: ctx.slideId,
+        timers: [],
+      } satisfies ExtensionStateResponse);
+      return false;
+    }
+    sendResponse({ ok: true });
+    return false;
+  });
+}
+
 function mountMiniTimerExtension(): void {
-  if (document.getElementById(HOST_ID)) {
-    return;
+  const existingHost = document.getElementById(HOST_ID);
+  if (existingHost) {
+    // Ping the existing host across isolated worlds using a shared DOM attribute.
+    // After an extension reload in chrome://extensions, the old instance's chrome.runtime.id
+    // is invalidated and won't answer — so we remove the stale host and mount the live one.
+    existingHost.setAttribute(ALIVE_ATTR, 'no');
+    existingHost.dispatchEvent(new Event(PING_EVENT));
+    if (existingHost.getAttribute(ALIVE_ATTR) === 'yes') {
+      return;
+    }
+    existingHost.remove();
   }
+
+  registerSyncMessageBridge();
 
   const host = document.createElement('div');
   host.id = HOST_ID;
   host.style.cssText =
-    'all: initial; position: fixed; inset: 0; width: 0; height: 0; overflow: visible; pointer-events: none; z-index: 2147483647;';
+    'display: block !important; position: fixed !important; top: 0 !important; left: 0 !important; width: 0 !important; height: 0 !important; margin: 0 !important; padding: 0 !important; border: 0 !important; overflow: visible !important; pointer-events: none !important; z-index: 2147483647 !important; visibility: visible !important; opacity: 1 !important;';
+
+  host.addEventListener(PING_EVENT, () => {
+    if (isRuntimeValid()) {
+      host.setAttribute(ALIVE_ATTR, 'yes');
+    }
+  });
 
   const fsEl = getFullscreenElement();
   const initialParent =

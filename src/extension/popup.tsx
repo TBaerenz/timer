@@ -33,21 +33,30 @@ async function getActiveTab(): Promise<chrome.tabs.Tab | null> {
 }
 
 async function sendToTab<T>(tabId: number, message: ExtensionMessage): Promise<T | null> {
-  try {
-    return (await chrome.tabs.sendMessage(tabId, message)) as T;
-  } catch {
-    // Content script not injected yet on an already-open tab; inject it now.
+  const delays = [0, 80, 180, 350];
+  let injected = false;
+
+  for (const delay of delays) {
+    if (delay > 0) {
+      await new Promise((r) => setTimeout(r, delay));
+    }
     try {
-      await chrome.scripting.executeScript({
-        target: { tabId },
-        files: ['content.js'],
-      });
-      await new Promise((r) => setTimeout(r, 80));
       return (await chrome.tabs.sendMessage(tabId, message)) as T;
     } catch {
-      return null;
+      if (!injected) {
+        injected = true;
+        try {
+          await chrome.scripting.executeScript({
+            target: { tabId },
+            files: ['content.js'],
+          });
+        } catch {
+          return null;
+        }
+      }
     }
   }
+  return null;
 }
 
 const PopupApp: React.FC = () => {
@@ -65,7 +74,7 @@ const PopupApp: React.FC = () => {
       setState(res);
       setError(null);
     } else {
-      setError('Auf dieser Seite konnte MiniTimer nicht gestartet werden.');
+      setError('Bitte lade diesen Tab einmal neu (F5) und versuche es erneut.');
     }
   }, []);
 
@@ -96,6 +105,12 @@ const PopupApp: React.FC = () => {
     if (res) {
       setState(res);
       setError(null);
+      // Re-sync slightly later in case content script was still finishing mount
+      window.setTimeout(() => {
+        void refreshState(tabId);
+      }, 160);
+    } else {
+      setError('Timer konnte nicht erstellt werden. Bitte lade den Tab einmal neu (F5).');
     }
   };
 
