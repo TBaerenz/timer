@@ -162,6 +162,10 @@ const PopupApp: React.FC = () => {
             ))}
           </div>
 
+          <div className="pp-shortcut">
+            Kürzel: <kbd>Alt</kbd>+<kbd>T</kbd> oder <kbd>Alt</kbd>+<kbd>Shift</kbd>+<kbd>T</kbd>
+          </div>
+
           {error && <div className="pp-notice">{error}</div>}
 
           <div className="pp-section-header">

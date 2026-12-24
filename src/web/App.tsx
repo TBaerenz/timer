@@ -152,17 +152,41 @@ export const App: React.FC = () => {
     }
   }, [pipContainer, timers]);
 
-  // Close modals on Escape
+  const handleAdd = useCallback((origin?: TimerRecord) => {
+    primeAudio();
+    setTimers((prev) => [
+      ...prev,
+      createTimer({
+        durationMs: origin?.durationMs ?? DEFAULT_DURATION_MS,
+        position: getSpawnPosition(origin?.position, prev.length),
+        existingCount: prev.length,
+        muted: origin?.muted ?? false,
+      }),
+    ]);
+  }, []);
+
+  // Close modals on Escape and spawn a new timer via Alt+T / Alt+Shift+T
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
         setShowExtensionModal(false);
         setShowInstallModal(false);
+        return;
+      }
+      if (!e.repeat && e.altKey && !e.ctrlKey && !e.metaKey && e.code === 'KeyT') {
+        const target = e.target as HTMLElement | null;
+        const isEditable =
+          target &&
+          (target.isContentEditable ||
+            ['input', 'textarea', 'select'].includes(target.tagName.toLowerCase()));
+        if (isEditable) return;
+        e.preventDefault();
+        handleAdd();
       }
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, []);
+  }, [handleAdd]);
 
   const handleStartPause = useCallback((id: string) => {
     const now = Date.now();
@@ -202,19 +226,6 @@ export const App: React.FC = () => {
           : t,
       ),
     );
-  }, []);
-
-  const handleAdd = useCallback((origin?: TimerRecord) => {
-    primeAudio();
-    setTimers((prev) => [
-      ...prev,
-      createTimer({
-        durationMs: origin?.durationMs ?? DEFAULT_DURATION_MS,
-        position: getSpawnPosition(origin?.position, prev.length),
-        existingCount: prev.length,
-        muted: origin?.muted ?? false,
-      }),
-    ]);
   }, []);
 
   const handleClose = useCallback((id: string) => {

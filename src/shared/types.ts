@@ -11,12 +11,17 @@ export interface PinState {
   mode: PinMode;
   /** Google Slides ID (e.g. "id.p" or "id.g123...") when mode === 'slide' */
   slideId?: string;
-  /** Relative offset to the slide container/viewport (0..1 or px) */
+  /** 1-based slide number fallback for reliable Editor <-> Present mode matching */
+  slideIndex?: number;
+  /** Relative offset to the slide container/viewport (0..1) */
   slideRelX?: number;
   slideRelY?: number;
   /** Document coordinates (viewport + scroll) when mode === 'page' */
   pageX?: number;
   pageY?: number;
+  /** Anchor scroll offsets of the detected scroll container when mode === 'page' */
+  scrollAnchorX?: number;
+  scrollAnchorY?: number;
 }
 
 export interface TimerRecord {

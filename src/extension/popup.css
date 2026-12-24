@@ -120,6 +120,22 @@ body {
   cursor: not-allowed;
 }
 
+.pp-shortcut {
+  font-size: 11px;
+  color: #64748b;
+  text-align: center;
+}
+
+.pp-shortcut kbd {
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 10.5px;
+  color: #cbd5e1;
+  background: rgba(255, 255, 255, 0.08);
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  border-radius: 4px;
+  padding: 1px 4px;
+}
+
 .pp-section-header {
   display: flex;
   align-items: center;

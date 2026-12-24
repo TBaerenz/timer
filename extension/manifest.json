@@ -30,5 +30,14 @@
       "run_at": "document_idle",
       "all_frames": false
     }
-  ]
+  ],
+  "commands": {
+    "spawn-timer": {
+      "suggested_key": {
+        "default": "Alt+Shift+T",
+        "mac": "Alt+Shift+T"
+      },
+      "description": "Neuen MiniTimer hinzufügen"
+    }
+  }
 }

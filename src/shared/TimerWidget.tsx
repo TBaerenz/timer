@@ -259,6 +259,7 @@ export const TimerWidget: React.FC<TimerWidgetProps> = ({
   return (
     <div
       ref={rootRef}
+      data-minitimer-id={timer.id}
       className={classes}
       style={style}
       role="group"

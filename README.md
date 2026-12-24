@@ -16,6 +16,7 @@ Kompakte, schwebende Timer-Anwendung auf Basis von **React, TypeScript und Vite*
 - **Präzise Zeitlogik** über absoluten Ziel-Zeitstempel (`targetEndTime = Date.now() + remainingMs`).
 - **Doppelklick (oder Doppeltipp) auf die Zeitanzeige** zur Inline-Bearbeitung (z. B. `5`, `2.5`, `05:30`, `1:02:30`, `90s`). `Enter`/Blur speichert, `Escape` bricht ab.
 - **Kompakte Controls:** Start/Pause, `+` (neuer Timer), `×` (schließen), Ton an/aus, sowie in der Extension der kontextbezogene **Pin-Button**.
+- **Tastenkombination:** Mit `Alt+T` (Web-App & Seiten) bzw. `Alt+Shift+T` (globaler Chrome-Extension-Shortcut, anpassbar unter `chrome://extensions/shortcuts`) sofort einen neuen Timer öffnen.
 - **DSGVO-konform & lokal:** Keinerlei Verbindung zu externen Servern (keine Google Fonts, keine CDNs, kein Tracking). Systemschriften, lokale Web-Audio-Klänge, strenge `default-src 'self'`-CSP im Produktions-Build und rein lokale Speicherung (`localStorage` bzw. `chrome.storage.local`).
 
 ---
